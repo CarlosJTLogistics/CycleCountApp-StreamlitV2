@@ -1,28 +1,640 @@
-name: Gateway PowerShell Runner
+name: Gateway PowerShell Runner (Baked-In Scaffold)
 
 on:
-  workflow_dispatch:
-    inputs:
-      ps_script:
-        description: 'Paste your multi-line PowerShell script here'
-        required: true
+  workflow_dispatch: {}   # manual run button; no inputs needed
 
 permissions:
-  contents: write   # allow push to the repo
+  contents: write      # allow push to the repo
 
 jobs:
-  run-ps:
+  run-scaffold:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - name: Run pasted PowerShell script
+      - name: Run scaffold (Streamlit app) and force-push to main
         shell: pwsh
         run: |
-          $content = @"
-          ${{ github.event.inputs.ps_script }}
-          "@
-          $temp = Join-Path $env:RUNNER_TEMP "gateway.ps1"
-          Set-Content -LiteralPath $temp -Value $content -Encoding UTF8
-          Write-Host "Saved gateway script to: $temp"
-          & $temp
+          $ErrorActionPreference = "Stop"
+
+          function Ensure-Dir { param([string]$Path) if (-not (Test-Path -LiteralPath $Path)) { New-Item -ItemType Directory -Path $Path | Out-Null } }
+          function Write-File { param([string]$Path, [string]$Content)
+            Ensure-Dir (Split-Path -Parent $Path)
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            [System.IO.File]::WriteAllText($Path, $Content, $utf8NoBom)
+          }
+
+          # ---- Repo metadata ----
+          $RepoPath   = "$env:GITHUB_WORKSPACE"
+          $RemoteUrl  = (git -C "$RepoPath" remote get-url origin)
+          $MainBranch = "main"
+
+          Write-Host "RepoPath : $RepoPath"
+          Write-Host "Remote   : $RemoteUrl"
+          Write-Host "Branch   : $MainBranch"
+          Write-Host "Mode     : Surgical writes; no backups or tags"
+
+          # ---------------- File contents (no markdown fences) ----------------
+          $gitignore = @"
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.log
+.env
+.venv/
+venv/
+.DS_Store
+Thumbs.db
+/data/
+logs/
+*.db
+*.sqlite3
+"@
+
+          $requirements = @"
+streamlit>=1.36
+pandas>=2.2
+plotly>=5.22
+pydantic>=2.6
+openpyxl>=3.1
+tzdata>=2024.1
+python-dotenv>=1.0
+"@
+
+          $readme = @"
+CycleCountApp-StreamlitV2
+
+A NEW Streamlit Cycle Counting app (separate from your current app) with:
+- Warehouse splash/loading screen
+- Bilingual UI (English/Spanish)
+- Live Dashboard (KPIs, charts, CSV export)
+- Assignments (20-minute lock) and My Assignments tabs
+- Sound + vibration feedback (default ON)
+- LOT normalization; per-pallet only; TUN are racks
+- Issue Type + Actual Pallet/LOT logged
+- Auto-clear fields after submit and auto-return to My Assignments
+- Central time via CC_TZ (default America/Chicago)
+- Defensive guards and error handling
+
+Run locally (PowerShell):
+  python -m venv .venv
+  . .\.venv\Scripts\Activate.ps1
+  pip install -r requirements.txt
+  $env:CC_TZ = "America/Chicago"
+  streamlit run app.py --server.headless true
+"@
+
+          $models = @"
+from __future__ import annotations
+from pydantic import BaseModel, Field
+from typing import Optional, Literal
+from datetime import datetime
+
+IssueType = Literal['None','Overage','Shortage','Damaged','Relabel','Other']
+
+class Assignment(BaseModel):
+    id: Optional[int] = None
+    location: str = Field(min_length=1)
+    pallet_id: str = Field(min_length=1)
+    sku: Optional[str] = None
+    lot: Optional[str] = None
+    expected_qty: Optional[float] = None
+    assigned_to: str
+    assigned_by: str
+    assigned_at: datetime
+    lock_until: datetime
+    status: Literal['open','in_progress','submitted','completed'] = 'open'
+
+class Submission(BaseModel):
+    id: Optional[int] = None
+    assignment_id: int
+    counted_qty: float = Field(ge=0)
+    note: Optional[str] = None
+    issue_type: IssueType = 'None'
+    actual_pallet: Optional[str] = None
+    actual_lot: Optional[str] = None
+    submitted_by: str
+    submitted_at: datetime
+"@
+
+          $db = @"
+import sqlite3
+from pathlib import Path
+from typing import Any, Iterable, List, Dict
+
+DB_PATH = Path('cyclecount.db')
+
+def connect():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def init_db():
+    conn = connect()
+    c = conn.cursor()
+    c.execute('''
+    CREATE TABLE IF NOT EXISTS assignments (
+        id INTEGER PRIMARY KEY,
+        location TEXT NOT NULL,
+        pallet_id TEXT NOT NULL,
+        sku TEXT,
+        lot TEXT,
+        expected_qty REAL,
+        assigned_to TEXT NOT NULL,
+        assigned_by TEXT NOT NULL,
+        assigned_at TEXT NOT NULL,
+        lock_until TEXT NOT NULL,
+        status TEXT NOT NULL
+    )''')
+    c.execute('''
+    CREATE TABLE IF NOT EXISTS submissions (
+        id INTEGER PRIMARY KEY,
+        assignment_id INTEGER NOT NULL,
+        counted_qty REAL NOT NULL,
+        note TEXT,
+        issue_type TEXT NOT NULL,
+        actual_pallet TEXT,
+        actual_lot TEXT,
+        submitted_by TEXT NOT NULL,
+        submitted_at TEXT NOT NULL,
+        FOREIGN KEY (assignment_id) REFERENCES assignments(id)
+    )''')
+    c.execute('''
+    CREATE TABLE IF NOT EXISTS settings (
+        key TEXT PRIMARY KEY,
+        value TEXT
+    )''')
+    c.execute('''
+    CREATE TABLE IF NOT EXISTS inventory (
+        id INTEGER PRIMARY KEY,
+        location TEXT,
+        pallet_id TEXT,
+        sku TEXT,
+        lot REAL,
+        qty REAL
+    )''')
+    conn.commit()
+    conn.close()
+
+def query(sql: str, params: Iterable[Any] = ()) -> List[Dict]:
+    conn = connect()
+    try:
+        cur = conn.execute(sql, params)
+        rows = cur.fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+def execute(sql: str, params: Iterable[Any] = ()) -> int:
+    conn = connect()
+    try:
+        cur = conn.execute(sql, params)
+        conn.commit()
+        return cur.lastrowid
+    finally:
+        conn.close()
+"@
+
+          $i18n = @"
+from typing import Dict
+
+t: Dict[str, Dict[str, str]] = {
+    'en': {
+        'app_title': 'Cycle Count',
+        'dashboard': 'Live Dashboard',
+        'assignments': 'Assignments',
+        'my_assignments': 'My Assignments',
+        'language': 'Language',
+        'english': 'English',
+        'spanish': 'Spanish',
+        'sound': 'Sound',
+        'vibration': 'Vibration',
+        'assignee': 'Assign to (name)',
+        'assigned_by': 'Assigned by',
+        'location': 'Location',
+        'pallet_id': 'Pallet ID',
+        'sku': 'SKU',
+        'lot': 'LOT Number',
+        'expected_qty': 'Expected QTY',
+        'counted_qty': 'Counted QTY',
+        'note': 'Note',
+        'issue_type': 'Issue Type',
+        'actual_pallet': 'Actual Pallet',
+        'actual_lot': 'Actual LOT',
+        'assign': 'Assign',
+        'submit': 'Submit',
+        'download_csv': 'Download Submissions (CSV)',
+        'who_are_you': 'Who are you?',
+        'inventory_upload': 'Inventory Upload',
+        'upload_excel': 'Upload Excel',
+        'column_mapping': 'Column Mapping',
+        'apply': 'Apply',
+        'success': 'Success',
+        'error': 'Error',
+        'no_assignments': 'No assignments found.',
+        'refresh': 'Refresh',
+        'load': 'Load',
+        'perform_count': 'Perform Count',
+        'submitted': 'Submitted',
+    },
+    'es': {
+        'app_title': 'Conteo Cíclico',
+        'dashboard': 'Tablero en Vivo',
+        'assignments': 'Asignaciones',
+        'my_assignments': 'Mis Asignaciones',
+        'language': 'Idioma',
+        'english': 'Inglés',
+        'spanish': 'Español',
+        'sound': 'Sonido',
+        'vibration': 'Vibración',
+        'assignee': 'Asignar a (nombre)',
+        'assigned_by': 'Asignado por',
+        'location': 'Ubicación',
+        'pallet_id': 'ID de Tarima',
+        'sku': 'SKU',
+        'lot': 'Número de Lote',
+        'expected_qty': 'Cantidad Esperada',
+        'counted_qty': 'Cantidad Contada',
+        'note': 'Nota',
+        'issue_type': 'Tipo de Incidencia',
+        'actual_pallet': 'Tarima Real',
+        'actual_lot': 'Lote Real',
+        'assign': 'Asignar',
+        'submit': 'Enviar',
+        'download_csv': 'Descargar Envíos (CSV)',
+        'who_are_you': '¿Quién eres?',
+        'inventory_upload': 'Carga de Inventario',
+        'upload_excel': 'Subir Excel',
+        'column_mapping': 'Mapeo de Columnas',
+        'apply': 'Aplicar',
+        'success': 'Éxito',
+        'error': 'Error',
+        'no_assignments': 'No se encontraron asignaciones.',
+        'refresh': 'Actualizar',
+        'load': 'Cargar',
+        'perform_count': 'Realizar Conteo',
+        'submitted': 'Enviada',
+    }
+}
+"@
+
+          $utils = @"
+from __future__ import annotations
+import os, io
+import pandas as pd
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+import streamlit as st
+import streamlit.components.v1 as components
+
+ASSIGN_NAME_OPTIONS = [
+    'Aldo','Alex','Carlos','Clayton','Cody','Enrique','Eric','James','Jake','Johntai','Karen','Kevin','Luis','Nyahok','Stephanie','Tyteanna'
+]
+
+def get_tz():
+    tz = os.environ.get('CC_TZ','America/Chicago')
+    try:
+        return ZoneInfo(tz)
+    except Exception:
+        return ZoneInfo('America/Chicago')
+
+def now_local():
+    return datetime.now(get_tz())
+
+def lock_until(minutes: int = 20):
+    return now_local() + timedelta(minutes=minutes)
+
+def normalize_lot(lot: str | None) -> str | None:
+    if not lot:
+        return None
+    digits = ''.join(ch for ch in str(lot) if ch.isdigit())
+    digits = digits.lstrip('0')
+    return digits if digits else None
+
+def df_from_excel(file_bytes: bytes) -> pd.DataFrame:
+    return pd.read_excel(io.BytesIO(file_bytes), engine='openpyxl')
+
+def download_button_from_rows(rows, filename='submissions.csv'):
+    import csv, io
+    if not rows:
+        st.download_button('⬇️ '+filename, data='', file_name=filename, mime='text/csv', disabled=True)
+        return
+    output = io.StringIO()
+    writer = csv.DictWriter(output, fieldnames=list(rows[0].keys()))
+    writer.writeheader()
+    writer.writerows(rows)
+    st.download_button('⬇️ '+filename, data=output.getvalue().encode('utf-8'), file_name=filename, mime='text/csv')
+
+def feedback(kind='scan', sound=True, vibrate=True):
+    freq = 880 if kind=='scan' else 660
+    dur = 120 if kind=='scan' else 160
+    vib = 100 if kind=='scan' else 200
+    html = f"""
+    <script>
+    (function(){{
+      try {{
+        {"(function(){ const AudioContext = window.AudioContext || window.webkitAudioContext; const ctx = new AudioContext(); const o = ctx.createOscillator(); const g = ctx.createGain(); o.connect(g); g.connect(ctx.destination); o.type='sine'; o.frequency.setValueAtTime(%d, ctx.currentTime); g.gain.setValueAtTime(0.001, ctx.currentTime); g.gain.exponentialRampToValueAtTime(0.2, ctx.currentTime + 0.01); o.start(); setTimeout(()=>{ g.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.03); o.stop(); ctx.close(); }, %d); })();" % (freq, dur) if sound else "" }
+        {"if('vibrate' in navigator){ try{ navigator.vibrate(["+str(vib)+"]); }catch(e){} }" if vibrate else "" }
+      }} catch(e) {{}}
+    }})();
+    </script>
+    """
+    components.html(html, height=0)
+
+def click_tab_by_label(label_text: str):
+    html = f"""
+    <script>
+    (function(){{
+      try {{
+        const tabs = Array.from(document.querySelectorAll('button[role="tab"], div[role="tab"]'));
+        const target = tabs.find(el => (el.innerText || '').trim().toLowerCase() === '{label_text}'.toLowerCase());
+        if (target) target.click();
+      }} catch(e) {{}}
+    }})();
+    </script>
+    """
+    components.html(html, height=0)
+"@
+
+          $app = @"
+from __future__ import annotations
+import os, time
+from datetime import datetime
+import pandas as pd
+import plotly.express as px
+import streamlit as st
+from models import Assignment, Submission
+import db
+from i18n import t
+from utils import (
+    ASSIGN_NAME_OPTIONS, now_local, lock_until, normalize_lot,
+    df_from_excel, download_button_from_rows, feedback, click_tab_by_label
+)
+
+st.set_page_config(page_title='Cycle Count', layout='wide')
+db.init_db()
+
+if 'lang' not in st.session_state: st.session_state['lang'] = 'en'
+if 'sound' not in st.session_state: st.session_state['sound'] = True
+if 'vibrate' not in st.session_state: st.session_state['vibrate'] = True
+if 'splash_done' not in st.session_state: st.session_state['splash_done'] = False
+
+def _(key: str) -> str:
+    return t.get(st.session_state['lang'], {}).get(key, key)
+
+if not st.session_state['splash_done']:
+    splash = st.empty()
+    with splash.container():
+        st.markdown("""
+        <style>
+          .wh-splash { position: fixed; inset: 0; z-index: 9999;
+            background: radial-gradient(circle at 50% 40%, #1f2937 0%, #0f172a 60%);
+            display:flex; align-items:center; justify-content:center; color:#e5e7eb; }
+          .wh-card { text-align:center; }
+          .spin { width:64px; height:64px; border:6px solid #1f2937; border-top:6px solid #60a5fa;
+                  border-radius:50%; animation: spin 1s linear infinite; margin: 14px auto; }
+          @keyframes spin { to { transform: rotate(360deg); } }
+        </style>
+        <div class='wh-splash'>
+          <div class='wh-card'>
+            <div style='font-size:48px'>🚛</div>
+            <div style='opacity:.85; font-weight:700'>Warehouse</div>
+            <div class='spin'></div>
+            <div style='opacity:.7'>Loading…</div>
+          </div>
+        </div>
+        """, unsafe_allow_html=True)
+    time.sleep(1.1)
+    splash.empty()
+    st.session_state['splash_done'] = True
+
+with st.sidebar:
+    st.markdown('### 🏭  ' + _('app_title'))
+    lang = st.selectbox(_('language'),
+                        [('en',_('english')),('es',_('spanish'))],
+                        format_func=lambda x: x[1],
+                        index=0 if st.session_state['lang']=='en' else 1)
+    st.session_state['lang'] = lang[0]
+    st.session_state['sound'] = st.toggle(_('sound'), value=st.session_state['sound'])
+    st.session_state['vibrate'] = st.toggle(_('vibration'), value=st.session_state['vibrate'])
+    st.caption('Central TZ: ' + os.environ.get('CC_TZ','America/Chicago'))
+
+tab_labels = (_('dashboard'), _('assignments'), _('my_assignments'))
+tabs = st.tabs(tab_labels)
+
+with tabs[0]:
+    col1, col2, col3, col4 = st.columns(4)
+    total = db.query('SELECT COUNT(*) c FROM assignments')[0]['c']
+    open_ = db.query(\"\"\"SELECT COUNT(*) c FROM assignments WHERE status in ('open','in_progress')\"\"\")[0]['c']
+    submitted = db.query(\"\"\"SELECT COUNT(*) c FROM assignments WHERE status in ('submitted','completed')\"\"\")[0]['c']
+    today = db.query(\"\"\"SELECT COUNT(*) c FROM submissions WHERE date(submitted_at) = date('now','localtime')\"\"\")[0]['c']
+    col1.metric('Total', total)
+    col2.metric(_('assignments') + ' open', open_)
+    col3.metric(_('submitted'), submitted)
+    col4.metric('Today', today)
+
+    rows = db.query('SELECT status, COUNT(*) c FROM assignments GROUP BY status')
+    if rows:
+        fig = px.pie(pd.DataFrame(rows), values='c', names='status', title='Status Mix', hole=0.3)
+        st.plotly_chart(fig, use_container_width=True)
+    else:
+        st.info('No data yet.')
+
+    st.divider()
+    st.subheader(_('download_csv'))
+    subs = db.query('SELECT * FROM submissions ORDER BY submitted_at DESC')
+    download_button_from_rows(subs, 'submissions.csv')
+
+with tabs[1]:
+    st.subheader(_('assignments'))
+    with st.form('assign_form', clear_on_submit=False):
+        c1, c2 = st.columns(2)
+        with c1:
+            assignee = st.selectbox(_('assignee'), ASSIGN_NAME_OPTIONS, index=None, placeholder='Select…')
+            assigned_by = st.selectbox(_('assigned_by'), ASSIGN_NAME_OPTIONS, index=None, placeholder='Select…')
+            location = st.text_input(_('location'))
+            pallet = st.text_input(_('pallet_id'))
+        with c2:
+            sku = st.text_input(_('sku'))
+            lot = st.text_input(_('lot'))
+            expected = st.number_input(_('expected_qty'), step=0.01, min_value=0.0, value=None, placeholder='')
+
+        submitted_assign = st.form_submit_button(_('assign'), use_container_width=True)
+        if submitted_assign:
+            try:
+                loc = (location or '').strip()
+                pal = (pallet or '').strip()
+                if not loc or not pal or not assignee or not assigned_by:
+                    st.error(_('error') + ': location, pallet, assignee, and assigned_by are required.')
+                else:
+                    dup = db.query(\"\"\"SELECT * FROM assignments WHERE location=? AND pallet_id=? AND status in ('open','in_progress')\"\"\", (loc, pal))
+                    if dup:
+                        st.warning(_('error') + ': already assigned/locked.')
+                    else:
+                        ts = now_local().isoformat()
+                        lk = lock_until(20).isoformat()
+                        db.execute(\"\"\"INSERT INTO assignments
+                          (location,pallet_id,sku,lot,expected_qty,assigned_to,assigned_by,assigned_at,lock_until,status)
+                          VALUES (?,?,?,?,?,?,?,?,?,?)\"\"\",
+                          (loc, pal, (sku or None), (normalize_lot(lot) if lot else None),
+                           (float(expected) if expected is not None else None),
+                           assignee, assigned_by, ts, lk, 'open'))
+                        feedback('scan', st.session_state['sound'], st.session_state['vibrate'])
+                        st.success(_('success') + ': assigned.')
+            except Exception as e:
+                st.error(_('error') + f': {e}')
+
+    st.divider()
+    st.subheader(_('inventory_upload'))
+    up = st.file_uploader(_('upload_excel'), type=['xlsx'], accept_multiple_files=False)
+    cc1, cc2, cc3, cc4, cc5 = st.columns(5)
+    with cc1: loc_col = st.text_input('Location Column')
+    with cc2: pal_col = st.text_input('Pallet Column')
+    with cc3: sku_col = st.text_input('SKU Column')
+    with cc4: lot_col = st.text_input('LOT Column')
+    with cc5: qty_col = st.text_input('QTY Column')
+    if st.button(_('apply'), use_container_width=False):
+        try:
+            if not up:
+                st.warning(_('error') + ': no file.')
+            else:
+                from utils import df_from_excel, normalize_lot
+                df = df_from_excel(up.read())
+                if loc_col not in df.columns:
+                    st.error(_('error') + ': invalid mapping (location column).')
+                else:
+                    db.execute('DELETE FROM inventory', ())
+                    for _, r in df.iterrows():
+                        import pandas as pd
+                        L = str(r[loc_col]) if pd.notna(r[loc_col]) else None
+                        if not L: continue
+                        P = str(r[pal_col]) if pal_col and pd.notna(r.get(pal_col, None)) else None
+                        S = str(r[sku_col]) if sku_col and pd.notna(r.get(sku_col, None)) else None
+                        LT = normalize_lot(str(r[lot_col])) if lot_col and pd.notna(r.get(lot_col, None)) else None
+                        Q = float(r[qty_col]) if qty_col and pd.notna(r.get(qty_col, None)) else None
+                        db.execute('INSERT INTO inventory(location,pallet_id,sku,lot,qty) VALUES (?,?,?,?,?)', (L,P,S,LT,Q))
+                    st.success(_('success') + ': inventory loaded.')
+        except Exception as ex:
+            st.error(_('error') + f': {ex}')
+
+with tabs[2]:
+    st.subheader(_('my_assignments'))
+    who = st.selectbox(_('who_are_you'), ASSIGN_NAME_OPTIONS, index=None, placeholder='Select…')
+
+    if st.button(_('refresh')):
+        st.experimental_rerun()
+
+    rows = []
+    if who:
+        rows = db.query(\"\"\"SELECT * FROM assignments WHERE assigned_to=? AND status in ('open','in_progress') ORDER BY assigned_at DESC\"\"\", (who,))
+    import pandas as pd
+    st.dataframe(pd.DataFrame(rows) if rows else pd.DataFrame(), use_container_width=True)
+    if not rows:
+        st.info(_('no_assignments'))
+
+    st.divider()
+    st.subheader(_('perform_count'))
+
+    with st.form('perform_form', clear_on_submit=False):
+        c1, c2, c3 = st.columns([1,1,1])
+        with c1:
+            sel_id = st.number_input('Assignment ID', step=1, min_value=0, value=0)
+            counted_qty = st.number_input(_('counted_qty'), step=0.01, min_value=0.0, value=None, placeholder='')
+            note = st.text_input(_('note'))
+        with c2:
+            ro_loc = st.text_input(_('location'), value='', disabled=True)
+            ro_pal = st.text_input(_('pallet_id'), value='', disabled=True)
+            ro_sku = st.text_input(_('sku'), value='', disabled=True)
+        with c3:
+            ro_lot = st.text_input(_('lot'), value='', disabled=True)
+            ro_exp = st.text_input(_('expected_qty'), value='', disabled=True)
+            issue = st.selectbox(_('issue_type'), ['None','Overage','Shortage','Damaged','Relabel','Other'], index=0)
+        c4, c5 = st.columns(2)
+        with c4:
+            actual_pallet = st.text_input(_('actual_pallet'))
+        with c5:
+            actual_lot = st.text_input(_('actual_lot'))
+
+        load_clicked = st.form_submit_button(_('load'))
+        submit_clicked = st.form_submit_button(_('submit'))
+
+        if load_clicked:
+            try:
+                if sel_id <= 0:
+                    st.warning(_('error') + ': invalid assignment id.')
+                else:
+                    rec = db.query('SELECT * FROM assignments WHERE id=?', (int(sel_id),))
+                    if not rec:
+                        st.warning(_('error') + ': id not found.')
+                    else:
+                        r = rec[0]
+                        st.session_state['ro_loc'] = r['location']
+                        st.session_state['ro_pal'] = r['pallet_id']
+                        st.session_state['ro_sku'] = r['sku'] or ''
+                        st.session_state['ro_lot'] = r['lot'] or ''
+                        st.session_state['ro_exp'] = '' if r['expected_qty'] is None else str(r['expected_qty'])
+                        feedback('scan', st.session_state['sound'], st.session_state['vibrate'])
+                        st.experimental_rerun()
+            except Exception as e:
+                st.error(_('error') + f': {e}')
+
+        if 'ro_loc' in st.session_state:
+            st.caption(f"{_('location')}: {st.session_state['ro_loc']}  |  {_('pallet_id')}: {st.session_state['ro_pal']}  |  {_('sku')}: {st.session_state['ro_sku']}  |  {_('lot')}: {st.session_state['ro_lot']}  |  {_('expected_qty')}: {st.session_state['ro_exp']}")
+
+        if submit_clicked:
+            try:
+                if not who:
+                    st.warning(_('error') + ': select your name.')
+                elif sel_id <= 0:
+                    st.warning(_('error') + ': invalid assignment id.')
+                else:
+                    rec = db.query('SELECT * FROM assignments WHERE id=?', (int(sel_id),))
+                    if not rec:
+                        st.warning(_('error') + ': assignment not found.')
+                    else:
+                        r = rec[0]
+                        if r['status'] in ('submitted','completed'):
+                            st.warning(_('error') + ': already submitted.')
+                        else:
+                            if counted_qty is None:
+                                st.warning(_('error') + ': counted qty required.')
+                            else:
+                                now_iso = now_local().isoformat()
+                                from utils import normalize_lot
+                                lot_norm = normalize_lot(actual_lot) if actual_lot else None
+                                db.execute(\"\"\"INSERT INTO submissions
+                                    (assignment_id,counted_qty,note,issue_type,actual_pallet,actual_lot,submitted_by,submitted_at)
+                                    VALUES (?,?,?,?,?,?,?,?)\"\"\",
+                                    (int(sel_id), float(counted_qty), (note or None), issue or 'None',
+                                     (actual_pallet or None), lot_norm, who, now_iso))
+                                db.execute('UPDATE assignments SET status=? WHERE id=?', ('submitted', int(sel_id)))
+                                feedback('submit', st.session_state['sound'], st.session_state['vibrate'])
+                                st.success(_('success') + ': submitted.')
+                                for k in ('ro_loc','ro_pal','ro_sku','ro_lot','ro_exp'):
+                                    if k in st.session_state: del st.session_state[k]
+                                click_tab_by_label(_('my_assignments'))
+                                st.experimental_rerun()
+            except Exception as e:
+                st.error(_('error') + f': {e}')
+"@
+
+          # ---------------- Write files ----------------
+          Write-File -Path (Join-Path $RepoPath ".gitignore")       -Content $gitignore
+          Write-File -Path (Join-Path $RepoPath "requirements.txt") -Content $requirements
+          Write-File -Path (Join-Path $RepoPath "README.md")        -Content $readme
+          Write-File -Path (Join-Path $RepoPath "models.py")        -Content $models
+          Write-File -Path (Join-Path $RepoPath "db.py")            -Content $db
+          Write-File -Path (Join-Path $RepoPath "i18n.py")          -Content $i18n
+          Write-File -Path (Join-Path $RepoPath "utils.py")         -Content $utils
+          Write-File -Path (Join-Path $RepoPath "app.py")           -Content $app
+
+          # ---------------- Commit & Force Push (no backups/tags) ----------------
+          git -C "$RepoPath" add .
+          if ((git -C "$RepoPath" status --porcelain) -ne $null) {
+            git -C "$RepoPath" commit -m "feat: Streamlit CycleCountApp v2 scaffold (baked-in)"
+            git -C "$RepoPath" push origin "$MainBranch" --force
+            Write-Host "✅ Pushed to $RemoteUrl ($MainBranch)."
+          } else {
+            Write-Host "ℹ️ No changes to commit."
