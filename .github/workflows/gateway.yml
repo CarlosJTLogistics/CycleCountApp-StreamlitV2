@@ -1,0 +1,28 @@
+name: Gateway PowerShell Runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      ps_script:
+        description: 'Paste your multi-line PowerShell script here'
+        required: true
+
+permissions:
+  contents: write   # allow push to the repo
+
+jobs:
+  run-ps:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run pasted PowerShell script
+        shell: pwsh
+        run: |
+          $content = @"
+          ${{ github.event.inputs.ps_script }}
+          "@
+          $temp = Join-Path $env:RUNNER_TEMP "gateway.ps1"
+          Set-Content -LiteralPath $temp -Value $content -Encoding UTF8
+          Write-Host "Saved gateway script to: $temp"
+          & $temp
